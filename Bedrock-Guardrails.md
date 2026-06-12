@@ -110,6 +110,49 @@ sam build && sam deploy
 `apply-guardrail` evaluates text against the guardrail without invoking a
 model, so it isolates "guardrail blocked it" from "the model declined".
 
+## Lesson 5: When patching keeps breaking things, split the topic
+
+The correction loop above has a failure mode: each word added to a single
+catch-all definition shifts the classifier's notion of "unrelated" for **every**
+question. We learned this the hard way — adding "usage and spend forecasts" to
+fix one false positive silently regressed *"How many tokens did Claude use
+today?"*, one of the app's own suggested questions that had passed before.
+
+That's the signal to stop word-tweaking. The structural fix is to replace the
+one catch-all with **several narrow deny topics**, each describing exactly one
+category to block, with its own examples:
+
+```yaml
+TopicsConfig:
+  - Name: CreativeWriting    # poems, jokes, stories, roleplay
+  - Name: GeneralKnowledge   # trivia, history, sports, news
+  - Name: CodingHelp         # write/debug/review code
+  - Name: PersonalAdvice     # health, career, travel, shopping
+```
+
+Why it works: instead of one vague judgment ("is this unrelated to a long list
+of things?"), the classifier answers several crisp ones ("is this a request for
+a poem? trivia? coding help?"). A usage question resembles none of them and
+passes cleanly — and there is no fragile in-scope list to maintain anymore.
+You enumerate what's *forbidden* (concrete, finite) instead of what's
+*allowed* (always incomplete).
+
+Two craft details that matter:
+
+- **Escape-hatch clauses** on boundary-prone topics: `GeneralKnowledge` ends
+  with "…that do not concern this AWS account's Bedrock usage, cost, or this
+  dashboard", so a definitional question like "what is the Cache R/W metric?"
+  isn't mistaken for trivia. Same for `CodingHelp` vs. "why is my Lambda's
+  token usage high?".
+- **Pick near-boundary examples** — "Plan my trip to Tokyo" (Tokyo is also the
+  deploy region), "Why does my SQL query fail?" (technical but out of scope).
+  Easy examples teach the classifier nothing.
+
+The general engineering takeaway: when one classifier rule keeps misfiring as
+you patch it, it's usually a **granularity** problem, not a wording problem —
+the same reason you split an overloaded IAM policy. Narrow rules are
+independently testable, and fixing one can't break another.
+
 ## Inspecting what's live
 
 ```bash
