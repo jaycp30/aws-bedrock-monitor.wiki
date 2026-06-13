@@ -1,0 +1,164 @@
+# Bedrock Invocation Logging & Usage Parsing — How the Dashboard Gets Its Numbers
+
+The whole dashboard rests on one data source: the CloudWatch log group
+`/aws/bedrock/model-invocations`. This page explains what that log group is, how
+it gets created, what it records, and how `backend/bedrock_logs.py` turns those
+raw logs into the per-model token counts and the time-series chart.
+
+> There is no single "how much Bedrock have I used?" API. The app **reconstructs**
+> usage from invocation logs, then multiplies by live prices and cross-checks
+> against Cost Explorer. This page covers the *logs* leg only.
+
+## Part 1 — `/aws/bedrock/model-invocations`
+
+### It's opt-in, and not created by our stack
+
+This log group is **not** automatic and **not** in `template.yaml`. It comes from
+the **Bedrock model-invocation logging** feature, which is **off by default**.
+Someone enabled it explicitly, and the log-group name (`/aws/bedrock/model-invocations`)
+is just the conventional name this project chose.
+
+### How it gets created (the chain)
+
+A single config call — `PutModelInvocationLoggingConfiguration` (run manually or
+via `bedrock-lens --setup`) — wires it up. Inspect the live config with:
+
+```bash
+aws bedrock get-model-invocation-logging-configuration --region ap-northeast-1
+```
+
+Example (sandbox):
+
+```json
+"cloudWatchConfig": {
+  "logGroupName": "/aws/bedrock/model-invocations",
+  "roleArn": "...:role/AmazonBedrockModelInvocationLoggingRole"
+},
+"textDataDeliveryEnabled": true,
+"imageDataDeliveryEnabled": false,
+"embeddingDataDeliveryEnabled": false,
+"videoDataDeliveryEnabled": true
+```
+
+The creation chain:
+
+1. The config tells Bedrock: log every invocation to this group, using this role.
+2. The **logging role** (`AmazonBedrockModelInvocationLoggingRole`) holds
+   `logs:CreateLogGroup` + `CreateLogStream` + `PutLogEvents`.
+3. Bedrock assumes that role and **auto-creates the log group** if absent, then
+   writes a record on every model call.
+
+This is **regional and opt-in**, which is why it must be enabled in *each* region
+for a multi-region deploy. No config = no log group = empty dashboard for that
+region (the parser handles this silently — see Part 2).
+
+### Logs vs metrics — why we use logs
+
+Bedrock also auto-emits CloudWatch **metrics** (`AWS/Bedrock`: `Invocations`,
+`InputTokenCount`, `OutputTokenCount`, `InvocationLatency`). We deliberately do
+**not** use those:
+
+| | Invocation Logging (used) | CloudWatch Metrics |
+|---|---|---|
+| On by default? | ❌ opt-in | ✅ always on |
+| Granularity | one record per call | aggregated |
+| Cache tokens broken out? | ✅ **yes** | ❌ no |
+| Prompt/response content? | optional (toggle) | never |
+
+Accurate cost needs the **cache read/write token split**, and only the logs carry
+it. That single fact drives the whole design.
+
+### What each record contains
+
+Each entry is JSON with `"schemaType": "ModelInvocationLog"` and includes:
+
+- **Context:** `timestamp`, `accountId`, `region`, `requestId`, `operation`
+  (`Converse`, `InvokeModel`, …), `modelId`.
+- **`input`:** `inputTokenCount`, **`cacheReadInputTokenCount`**,
+  **`cacheWriteInputTokenCount`** — and, if text delivery is on, the prompt body.
+- **`output`:** `outputTokenCount` — and, if text delivery is on, the completion.
+- **Latency** and the data-delivery flags.
+
+The parser reads only the **token counts**; it ignores the prompt/response bodies.
+
+### ⚠️ Privacy note (matters for clients)
+
+`textDataDeliveryEnabled: true` is what guarantees token counts are present — but
+it **also writes full prompts and completions into the log group**. For a client
+account that means prompt/response content sits at rest in CloudWatch Logs — a
+real **PII / data-residency / compliance** consideration. Mitigations: KMS
+encryption on the group, tight IAM read access, short retention — or confirm the
+client is comfortable with content at rest before enabling.
+
+## Part 2 — `backend/bedrock_logs.py`
+
+Small file, three distinct jobs: **read**, **canonicalize**, **aggregate**.
+
+### Job 1 — `iter_log_events` — read the raw logs
+
+A **generator** (streams records, doesn't build a giant list). For one region's
+log group, between two epoch-ms timestamps:
+
+- Uses `filter_log_events` (not Logs Insights) — **no per-GB scan charge**, just
+  standard API calls.
+- **Graceful "no logging" path:** if the log group doesn't exist, AWS throws
+  `ResourceNotFoundException`; the function `return`s silently → "zero records
+  for this region." This is what masks a forgotten per-region enablement: the
+  dashboard loads but shows zero, no error.
+- **Paginates** via `nextToken` until exhausted (otherwise you'd see only the
+  first page).
+- Per event: parses the `message` JSON, skips malformed lines, keeps only
+  `schemaType == "ModelInvocationLog"`, and tags each with `_eventId` /
+  `_ingestionTime` / `_timestamp` (added metadata, for dedup + bucketing).
+
+### Job 2 — `normalize_model_id` — one id per model
+
+The same model logs under many ids: `arn:…/jp.anthropic.claude-sonnet-4-6:0`,
+`us.anthropic.claude-sonnet-4-6`, `global.anthropic.claude-sonnet-4-6`… all the
+same model via different inference profiles. Without merging, the per-model table
+shows duplicate rows. It strips:
+
+1. ARN → id (everything after the last `/`).
+2. The geographic prefix (`us.` / `eu.` / `ap.` / `global.`).
+3. The trailing version (`:0`, via regex).
+
+→ one canonical key like `anthropic.claude-sonnet-4-6`. It separately remembers
+`is_global` because global profiles can be priced differently.
+
+### Job 3 — `_bucket` + `aggregate` — totals + time series
+
+- **`_bucket`** floors an epoch-ms timestamp to a period boundary
+  (`(ms//1000)//period*period`) → ISO string. e.g. with a 1-hour period, 14:37
+  and 14:52 both floor to 14:00 — that's how individual calls become chart points.
+- **`aggregate`** consumes the streamed records and builds two structures:
+  - **`usage[model]`** — `calls` + the four token sums (`input`, `output`,
+    `cache_write`, `cache_read`) + `is_global`. → the per-model table.
+  - **`series[bucket]`** — input (incl. cache tokens), output, invocations per
+    time bucket. → the chart.
+  - The `into=` parameter lets callers **accumulate across regions** into one
+    `usage` dict — that's how the multi-region fan-out merges into single totals.
+
+### The shape
+
+```
+iter_log_events(region A) ─┐
+iter_log_events(region B) ─┼─▶ aggregate(...) ─▶ usage{model: tokens/calls}  → per-model table
+iter_log_events(region C) ─┘                  └▶ series{time: tokens/calls}  → chart
+        (lazy streams)         (sum + bucket)
+```
+
+Pricing and billed-cost (Cost Explorer) happen *outside* this file — it deals
+purely in tokens and counts.
+
+## Client-deploy checklist (for this data path)
+
+- **Enable invocation logging in every client region** (`PutModelInvocationLoggingConfiguration`
+  + a logging role with `CreateLogGroup`/`CreateLogStream`/`PutLogEvents`). Add the
+  `aws:SourceAccount` condition on the role's trust policy.
+- **Verify each region's log group actually has events** after enabling — the
+  silent-empty path won't warn you.
+- **Decide the content-logging policy** (text delivery on = prompts at rest).
+- High-volume regions lean on the pagination loop; watch the `usage_build_timing`
+  log for per-region scan latency.
+
+See also: [Frontend Architecture](Frontend-Architecture) · [QA Hardening Findings](QA-Hardening-Findings)
