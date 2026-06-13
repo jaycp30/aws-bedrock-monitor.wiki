@@ -1,0 +1,223 @@
+# QA Hardening Findings
+
+This page captures the first focused QA/security/performance hardening pass for
+the sandbox Bedrock Monitor deployment. The goal of the pass was to find the
+highest-impact issues before treating the app as a reusable client pattern.
+
+## Summary
+
+The pass focused on authentication, API abuse resistance, least-privilege IAM,
+frontend dependency risk, and deployment headers. The main fixes were deployed
+to the sandbox stack and the frontend was rebuilt through Amplify.
+
+## Fixed Issues
+
+### 1. OAuth callback missing CSRF state validation
+
+**Risk:** The Cognito Hosted UI flow used Authorization Code + PKCE, but did not
+validate an OAuth `state` parameter on redirect. PKCE protects the code
+exchange, but `state` is still the standard protection against login CSRF and
+callback mix-up.
+
+**Fix:** Generate a random `state` before redirecting to Cognito, store it with
+the PKCE verifier, and require the returned state to match before exchanging the
+authorization code.
+
+**Files changed:** `frontend/src/auth.ts`
+
+**Verification:** Login still succeeds with Cognito Hosted UI after the state
+round trip.
+
+### 2. Tokens persisted in localStorage
+
+**Risk:** ID and access tokens were stored in `localStorage`, which persists
+across browser restarts and increases exposure if frontend script execution is
+ever compromised.
+
+**Fix:** Store active tokens in `sessionStorage` instead. Keep compatibility
+cleanup so old token values are removed from `localStorage` when read or
+replaced.
+
+**Files changed:** `frontend/src/auth.ts`
+
+**Verification:** Authenticated app flow still works after login; logout clears
+both `sessionStorage` and old `localStorage` keys.
+
+### 3. Backend returned raw exception messages
+
+**Risk:** `/usage` and `/ask` returned `str(exc)` to clients on failures. That
+could expose AWS error details, resource names, implementation details, or
+backend behavior.
+
+**Fix:** Return generic client-safe errors and log exception type/message on the
+Lambda side for debugging.
+
+**Files changed:** `backend/app.py`
+
+**Verification:** Synthetic handler tests return generic `500` responses while
+still allowing server-side logging.
+
+### 4. Unbounded Ask request body size
+
+**Risk:** `/ask` accepted arbitrary request bodies before parsing JSON. Large
+bodies could waste Lambda memory, increase latency, or become a low-effort abuse
+path.
+
+**Fix:** Added `MAX_BODY_BYTES`, defaulting to 64 KiB, and return `413` for
+oversized bodies.
+
+**Files changed:** `backend/app.py`
+
+**Verification:** Direct handler smoke test returns `413` for oversized request
+bodies.
+
+### 5. Malformed chat message text could trigger 500s
+
+**Risk:** Chat validation called `.strip()` on message text without first
+checking that the value was a string. A malformed request such as
+`{"text": 123}` could produce a server error.
+
+**Fix:** Validate that every chat message is an object with a supported role and
+string `text` before trimming or truncating it.
+
+**Files changed:** `backend/app.py`
+
+**Verification:** Direct handler smoke test returns `400` with
+`message text must be a string`.
+
+### 6. Custom usage ranges were not bounded
+
+**Risk:** `/usage?range=custom` could request broad time windows, increasing
+CloudWatch Logs and Cost Explorer work. That affects latency and can increase
+API cost.
+
+**Fix:** Validate custom date parsing and ordering, clamp future end dates to
+now, and limit custom ranges to `MAX_RANGE_DAYS`, defaulting to 90 days.
+
+**Files changed:** `backend/app.py`
+
+**Verification:** Direct handler smoke test returns `400` for a custom range
+over 90 days.
+
+### 7. Route and method handling was too loose
+
+**Risk:** Unknown paths and unsupported methods were not handled explicitly,
+making API behavior harder to reason about and test.
+
+**Fix:** Added explicit `OPTIONS` handling, `404` for unknown paths, and `405`
+for unsupported methods.
+
+**Files changed:** `backend/app.py`
+
+**Verification:** Direct handler smoke test returns `404` for an unknown route.
+
+### 8. Cognito app client defaults needed hardening
+
+**Risk:** The app client did not explicitly enable token revocation,
+user-existence protection, or shorter token validity. Those are safer defaults
+for an authenticated dashboard.
+
+**Fix:** Enabled token revocation, set `PreventUserExistenceErrors: ENABLED`,
+and set access/ID token validity to 1 hour and refresh token validity to 1 day.
+
+**Files changed:** `template.yaml`
+
+**Verification:** `sam validate --region ap-northeast-1 --lint` passed, and the
+sandbox stack update completed successfully.
+
+### 9. Bedrock invoke IAM policy was too broad
+
+**Risk:** The Lambda role could invoke any Bedrock foundation model and any
+inference profile. That exceeded the app's intended Ask-agent scope.
+
+**Fix:** Narrowed Bedrock invoke permissions to Anthropic Claude foundation
+models and the configured inference profile.
+
+**Files changed:** `template.yaml`
+
+**Verification:** `sam deploy --config-env sandbox` completed successfully and
+the Ask agent still works against the configured Claude model.
+
+**Watch item:** This intentionally makes the policy Claude-specific. If the app
+switches to a non-Anthropic model later, update the IAM resource scope at the
+same time as `BedrockModelId`.
+
+### 10. Frontend dependency and bundle hardening
+
+**Risk:** `npm audit` reported Vite/esbuild development-server issues, and the
+Lottie runtime introduced an `eval` warning plus unnecessary bundle weight.
+
+**Fix:** Upgraded Vite and the React plugin, removed `lottie-react`, replaced
+loading animations with CSS, and deleted unused Lottie JSON assets.
+
+**Files changed:** `frontend/package.json`, `frontend/package-lock.json`,
+`frontend/src/components/AskBox.tsx`,
+`frontend/src/components/LoadingState.tsx`, `frontend/src/styles.css`,
+`frontend/src/assets/ask-thinking.json`, `frontend/src/assets/loading.json`
+
+**Verification:** `npm audit --audit-level=moderate` reports zero
+vulnerabilities. `npm run build` passes. The production JavaScript bundle was
+reduced from roughly 976 kB to roughly 540 kB.
+
+**Watch item:** Vite still warns that the main chunk is over 500 kB. The next
+performance pass should consider route or chart-library code splitting.
+
+## Bonus Finding: Amplify monorepo custom headers
+
+**Risk:** Security headers were initially placed in `frontend/customHttp.yml`.
+For Amplify monorepo apps, that file location and shape are not sufficient, so
+headers may silently not apply.
+
+**Fix:** Move `customHttp.yml` to the repo root and use the monorepo
+`applications` shape with `appRoot: frontend`.
+
+**Files changed:** `customHttp.yml`
+
+**Verification:**
+
+```bash
+curl -I https://main.d9o6kwnfny1nv.amplifyapp.com/
+```
+
+Confirmed live headers:
+
+```text
+permissions-policy
+strict-transport-security
+x-content-type-options: nosniff
+x-frame-options: DENY
+referrer-policy
+```
+
+See also: [Amplify Hosting](Amplify-Hosting)
+
+## Verification Commands
+
+```bash
+# Backend syntax checks
+cd backend
+python3 -m py_compile app.py ask.py bedrock_logs.py pricing.py
+
+# Frontend build and audit
+cd ../frontend
+npm run build
+npm audit --audit-level=moderate
+
+# SAM validation and deploy, run manually from repo root
+cd ..
+sam validate --region ap-northeast-1 --lint
+sam build
+sam deploy --config-env sandbox
+
+# Frontend headers after Amplify deploy
+curl -I https://main.d9o6kwnfny1nv.amplifyapp.com/
+```
+
+## Remaining Watch Items
+
+- The frontend bundle is smaller but still slightly over Vite's 500 kB warning.
+- Bedrock invoke permissions are intentionally Claude-specific.
+- Amplify security headers depend on root-level `customHttp.yml` for the
+  monorepo setup.
+- Continue to treat `sam deploy` and other mutating AWS commands as manual user
+  actions for this learning sandbox.
