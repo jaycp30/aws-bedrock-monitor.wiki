@@ -191,6 +191,47 @@ referrer-policy
 
 See also: [Amplify Hosting](Amplify-Hosting)
 
+## Performance Finding: Usage cache
+
+After the first hardening deploy, Lambda and API Gateway metrics showed `/usage`
+requests taking up to roughly 17 seconds in the recent test window. Structured
+timing logs were added to separate Lambda handler time from pricing, CloudWatch
+Logs, Cost Explorer, and Bedrock model latency.
+
+For `/usage`, the cold path was dominated by pricing initialization and the
+first CloudWatch log scan:
+
+```json
+{
+  "pricing_ms": 3246.67,
+  "logs_ap-northeast-1_ms": 2808.51,
+  "cost_explorer_ms": 689.19
+}
+```
+
+**Fix:** Add a short-lived, in-memory `/usage` payload cache for warm Lambda
+containers. The TTL is controlled by `USAGE_CACHE_TTL_SECONDS`, currently set
+to 60 seconds in `template.yaml`.
+
+**Files changed:** `backend/app.py`, `template.yaml`
+
+**Verification:** Two identical deployed `/usage?range=7d` Lambda invokes
+produced one cache miss and one cache hit:
+
+```json
+{"event": "usage_cache", "hit": false, "ttl_seconds": 60, "range": "7d", "regions": ["ap-northeast-1"]}
+{"event": "http_request", "method": "GET", "path": "/usage", "status": 200, "duration_ms": 6745.87}
+{"event": "usage_cache", "hit": true, "age_ms": 9146.93, "range": "7d", "regions": ["ap-northeast-1"]}
+{"event": "http_request", "method": "GET", "path": "/usage", "status": 200, "duration_ms": 0.1}
+```
+
+**Result:** Repeated `/usage` requests in the same warm Lambda container dropped
+from about 6.7 seconds to about 0.1 ms at the Lambda handler level.
+
+**Caveat:** This is a per-container cache, not a distributed cache. A cold
+Lambda container still does the full build path, and different warm containers
+do not share cached payloads.
+
 ## Verification Commands
 
 ```bash
