@@ -52,6 +52,96 @@ This is **regional and opt-in**, which is why it must be enabled in *each* regio
 for a multi-region deploy. No config = no log group = empty dashboard for that
 region (the parser handles this silently — see Part 2).
 
+### Two ways this got enabled (they differ — read this)
+
+There are **two distinct procedures** in this project, and the IAM role name tells
+you which was used in a given account:
+
+| Account | Procedure | Logging role | Notes |
+|---------|-----------|--------------|-------|
+| **Sandbox** (Tokyo, personal `441342223857`) | `bedrock-lens --setup --region ap-northeast-1` | `AmazonBedrockModelInvocationLoggingRole` (auto-named by the tool) | Quick. The tool's role includes `logs:CreateLogGroup`, so it auto-creates the group. |
+| **Client** (`331180699842`, 5 regions) | **Manual**, hardened, least-privilege | `BedrockInvocationLoggingRole` (hand-named) | `bedrock-lens` was **not** used here. |
+
+The client setup was done by hand for two reasons: (1) to add `aws:SourceAccount`
++ `aws:SourceArn` confused-deputy protection on the trust policy, which
+`bedrock-lens` does not, and (2) to scope the write policy tightly. A tell-tale
+sign: the client role's policy has **no `logs:CreateLogGroup`** — so the log group
+must be created *first*, manually, before logging can be turned on.
+
+#### The exact manual client procedure (reproducible)
+
+```bash
+ACCOUNT=331180699842
+P=<client-profile>
+
+# 1. One-time: create the logging role (IAM is global) -----------------
+cat > bedrock-logging-trust.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Service": "bedrock.amazonaws.com" },
+    "Action": "sts:AssumeRole",
+    "Condition": {
+      "StringEquals": { "aws:SourceAccount": "${ACCOUNT}" },
+      "ArnLike":      { "aws:SourceArn": "arn:aws:bedrock:*:${ACCOUNT}:*" }
+    }
+  }]
+}
+EOF
+
+aws iam create-role --profile "$P" \
+  --role-name BedrockInvocationLoggingRole \
+  --assume-role-policy-document file://bedrock-logging-trust.json
+
+cat > bedrock-logging-write.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+    "Resource": "arn:aws:logs:*:${ACCOUNT}:log-group:/aws/bedrock/model-invocations:log-stream:aws/bedrock/modelinvocations*"
+  }]
+}
+EOF
+
+aws iam put-role-policy --profile "$P" \
+  --role-name BedrockInvocationLoggingRole \
+  --policy-name BedrockInvocationLoggingWrite \
+  --policy-document file://bedrock-logging-write.json
+
+# 2. Per region: create the log group, then turn logging on ------------
+ROLE_ARN="arn:aws:iam::${ACCOUNT}:role/BedrockInvocationLoggingRole"
+
+for r in us-east-1 eu-west-1 us-west-2 ca-central-1 ap-southeast-2; do
+  # The role intentionally lacks CreateLogGroup, so make the group first:
+  aws logs create-log-group --region "$r" --profile "$P" \
+    --log-group-name /aws/bedrock/model-invocations 2>/dev/null || true
+
+  cat > logging-$r.json <<EOF
+{
+  "cloudWatchConfig": {
+    "logGroupName": "/aws/bedrock/model-invocations",
+    "roleArn": "${ROLE_ARN}"
+  },
+  "textDataDeliveryEnabled": false,
+  "imageDataDeliveryEnabled": true,
+  "embeddingDataDeliveryEnabled": true,
+  "videoDataDeliveryEnabled": true
+}
+EOF
+
+  aws bedrock put-model-invocation-logging-configuration \
+    --region "$r" --profile "$P" \
+    --logging-config file://logging-$r.json
+done
+```
+
+> **Privacy note:** `textDataDeliveryEnabled` is **`false`** above — user prompts and
+> model responses are never captured, only token counts. See
+> **[Logging Data Delivery & Privacy](Logging-Data-Delivery-and-Privacy)** for why,
+> and for proof the dashboard still works without prompt text.
+
 ### Logs vs metrics — why we use logs
 
 Bedrock also auto-emits CloudWatch **metrics** (`AWS/Bedrock`: `Invocations`,
