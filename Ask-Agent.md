@@ -219,6 +219,33 @@ just `ask_chat()` with a one-message history.
 
 ---
 
+## Code map — where each piece lives
+
+The Ask feature is almost entirely in **one file**: `backend/ask.py`. The HTTP route
+that calls it lives in `backend/app.py`. Precise breakdown:
+
+### `backend/ask.py` — the whole agent
+
+| What | Location | Purpose |
+|------|----------|---------|
+| Model + limits config | `ask.py:19-25` | `MODEL_ID` (Haiku default), `MAX_TURNS`, `MAX_TOKENS`, `GUARDRAIL_ID`/`VERSION` — all env-driven |
+| System prompt | `ask.py:29-40` | `SYSTEM_PROMPT` — steers the model to usage/cost topics, "always use the tool, never invent numbers" |
+| Tool definition | `ask.py:42-66` | `TOOLS` — the single `get_usage` tool with its input schema (`range` enum) |
+| Tool executor | `ask.py:76-90` | `_run_tool()` — calls the dashboard's own `get_usage_payload()` so answers use real numbers |
+| Converse call builder | `ask.py:93-107` | `_converse_kwargs()` — assembles model + system + tools + Guardrail config |
+| Main loop | `ask.py:120-186` | `ask_chat()` — builds messages, tags the latest turn for the Guardrail, runs the `bedrock.converse()` tool-use loop |
+| CLI / single-question entry | `ask.py:115-117` | `ask()` — wraps `ask_chat()` for one-shot use |
+
+### `backend/app.py` — the route that invokes it
+
+| What | Location | Purpose |
+|------|----------|---------|
+| Input validation | `app.py:332-371` | `_validate_chat()` — cleans the `{messages:[...]}` thread (roles alternate, ends with user, length caps) |
+| The `POST /ask` handler | `app.py:394-415` | Validates, lazy-imports `ask`, calls `ask.ask_chat(history, region=...)`, returns `{answer}` |
+
+> Line numbers are a snapshot and may drift as the code changes — use the function
+> and constant names as the durable anchors.
+
 ## Related pages
 
 - **[Bedrock Guardrails](Bedrock-Guardrails)** — the enforcement layer in detail (and the gotchas).
