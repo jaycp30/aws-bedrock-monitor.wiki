@@ -2,7 +2,7 @@
 
 This page captures the first focused QA/security/performance hardening pass for
 the sandbox Bedrock Monitor deployment. The goal of the pass was to find the
-highest-impact issues before treating the app as a reusable client pattern.
+highest-impact issues before treating the app as a reusable deployment pattern.
 
 ## Summary
 
@@ -262,7 +262,7 @@ aws bedrock-runtime apply-guardrail \
 detection**, which classifies far more accurately and should tell the model
 "Haiku" from the poem. It needs guardrail cross-region inference config (see the
 classic-vs-standard tier note) — deferred until name-based comparison becomes a
-real requirement, e.g. before client use.
+real requirement, e.g. before Preprod use.
 
 ## Bonus Finding: Amplify monorepo custom headers
 

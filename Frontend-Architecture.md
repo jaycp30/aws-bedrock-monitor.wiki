@@ -68,7 +68,7 @@ Each is a reusable UI function, one per file:
 - **`format.ts`** — pure helpers: format numbers, currency, dates for display.
 
 ### Styling + types
-- **`theme.css`** — design tokens (Gatekeeper brand colors/spacing as CSS variables).
+- **`theme.css`** — design tokens (brand colors/spacing as CSS variables).
 - **`styles.css`** — the actual component styling, using those tokens.
 - **`vite-env.d.ts`** — auto-generated TypeScript declarations for Vite env vars.
   Never edited by hand.

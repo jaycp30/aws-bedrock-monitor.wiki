@@ -153,11 +153,11 @@ estimated cost. When they diverge (often a lot in sandbox), it's one of:
 This is exactly the explanation the Ask agent gives when asked "why is estimated
 ≠ billed?" — and it's grounded in these two code paths.
 
-## Client-deploy notes
+## Preprod-deploy notes
 
-- **Cost Explorer must be enabled** in the client account (it's account-wide, opt-in
+- **Cost Explorer must be enabled** in the Preprod account (it's account-wide, opt-in
   the first time). Without it, billed cost stays empty and you'll see the warning.
-- **CE is account-level**, so the billed figure reflects the *whole* client account's
+- **CE is account-level**, so the billed figure reflects the *whole* Preprod account's
   Bedrock spend across regions — fine, since we filter by SERVICE and group by region.
 - **Pricing is per-region**; the CSV path covers Claude in each region, and the
   cross-region prefixes are derived live — but **sanity-check a new region's prices

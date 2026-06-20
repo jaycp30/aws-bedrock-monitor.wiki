@@ -60,19 +60,19 @@ you which was used in a given account:
 | Account | Procedure | Logging role | Notes |
 |---------|-----------|--------------|-------|
 | **Sandbox** (Tokyo, personal `441342223857`) | `bedrock-lens --setup --region ap-northeast-1` | `AmazonBedrockModelInvocationLoggingRole` (auto-named by the tool) | Quick. The tool's role includes `logs:CreateLogGroup`, so it auto-creates the group. |
-| **Client** (`331180699842`, 5 regions) | **Manual**, hardened, least-privilege | `BedrockInvocationLoggingRole` (hand-named) | `bedrock-lens` was **not** used here. |
+| **Preprod** (5 regions) | **Manual**, hardened, least-privilege | `BedrockInvocationLoggingRole` (hand-named) | `bedrock-lens` was **not** used here. |
 
-The client setup was done by hand for two reasons: (1) to add `aws:SourceAccount`
+The Preprod setup was done by hand for two reasons: (1) to add `aws:SourceAccount`
 + `aws:SourceArn` confused-deputy protection on the trust policy, which
 `bedrock-lens` does not, and (2) to scope the write policy tightly. A tell-tale
-sign: the client role's policy has **no `logs:CreateLogGroup`** — so the log group
+sign: the Preprod role's policy has **no `logs:CreateLogGroup`** — so the log group
 must be created *first*, manually, before logging can be turned on.
 
-#### The exact manual client procedure (reproducible)
+#### The exact manual Preprod procedure (reproducible)
 
 ```bash
-ACCOUNT=331180699842
-P=<client-profile>
+ACCOUNT=<preprod-account-id>
+P=<preprod-profile>
 
 # 1. One-time: create the logging role (IAM is global) -----------------
 cat > bedrock-logging-trust.json <<EOF
@@ -163,7 +163,8 @@ it. That single fact drives the whole design.
 Each entry is JSON with `"schemaType": "ModelInvocationLog"` and includes:
 
 - **Context:** `timestamp`, `accountId`, `region`, `requestId`, `operation`
-  (`Converse`, `InvokeModel`, …), `modelId`.
+  (`Converse`, `InvokeModel`, …), `modelId`, and **`identity.arn`** (the IAM
+  principal — used for the By-user table; see Job 2b).
 - **`input`:** `inputTokenCount`, **`cacheReadInputTokenCount`**,
   **`cacheWriteInputTokenCount`** — and, if text delivery is on, the prompt body.
 - **`output`:** `outputTokenCount` — and, if text delivery is on, the completion.
@@ -171,14 +172,14 @@ Each entry is JSON with `"schemaType": "ModelInvocationLog"` and includes:
 
 The parser reads only the **token counts**; it ignores the prompt/response bodies.
 
-### ⚠️ Privacy note (matters for clients)
+### ⚠️ Privacy note (matters for shared accounts)
 
 `textDataDeliveryEnabled: true` is what guarantees token counts are present — but
-it **also writes full prompts and completions into the log group**. For a client
-account that means prompt/response content sits at rest in CloudWatch Logs — a
-real **PII / data-residency / compliance** consideration. Mitigations: KMS
-encryption on the group, tight IAM read access, short retention — or confirm the
-client is comfortable with content at rest before enabling.
+it **also writes full prompts and completions into the log group**. For a Preprod
+(shared) account that means prompt/response content sits at rest in CloudWatch Logs —
+a real **PII / data-residency / compliance** consideration. Mitigations: KMS
+encryption on the group, tight IAM read access, short retention — or confirm
+stakeholders are comfortable with content at rest before enabling.
 
 ## Part 2 — `backend/bedrock_logs.py`
 
@@ -215,34 +216,60 @@ shows duplicate rows. It strips:
 → one canonical key like `anthropic.claude-sonnet-4-6`. It separately remembers
 `is_global` because global profiles can be priced differently.
 
-### Job 3 — `_bucket` + `aggregate` — totals + time series
+### Job 2b — `identity_principal` — who made the call
+
+Every record carries an `identity.arn` — the IAM principal that invoked Bedrock.
+`identity_principal()` turns that ARN into a **(display name, full ARN)** pair so the
+dashboard can show a readable "By user" table:
+
+| ARN shape | Display |
+|-----------|---------|
+| `…:user/alex.o@example.com` | `alex.o@example.com` |
+| `…:assumed-role/<role>/<session>` | `<role>/<session>` |
+| `…:role/<role>` | `<role>` |
+| missing / unparseable | `unknown` |
+
+> **`identity.arn` is metadata, not content** — it is present even when
+> `textDataDeliveryEnabled` is `false`. So per-user attribution works *without*
+> capturing any prompt or response text. It only reflects invocations made **after**
+> invocation logging was enabled in that region.
+
+### Job 3 — `_bucket` + `aggregate` — totals + time series + per-user
 
 - **`_bucket`** floors an epoch-ms timestamp to a period boundary
   (`(ms//1000)//period*period`) → ISO string. e.g. with a 1-hour period, 14:37
   and 14:52 both floor to 14:00 — that's how individual calls become chart points.
-- **`aggregate`** consumes the streamed records and builds two structures:
+- **`aggregate`** consumes the streamed records and returns **three** structures
+  `(usage, series, users)`:
   - **`usage[model]`** — `calls` + the four token sums (`input`, `output`,
     `cache_write`, `cache_read`) + `is_global`. → the per-model table.
   - **`series[bucket]`** — input (incl. cache tokens), output, invocations per
     time bucket. → the chart.
-  - The `into=` parameter lets callers **accumulate across regions** into one
-    `usage` dict — that's how the multi-region fan-out merges into single totals.
+  - **`users[principal]`** — the same per-model token/call fields, grouped by the
+    `identity_principal()` display name (with `identity_arn`). → the **By user** table.
+    `app.py` prices each user's models and rolls them up into the `by_user` payload.
 
 ### The shape
 
 ```
-iter_log_events(region A) ─┐
-iter_log_events(region B) ─┼─▶ aggregate(...) ─▶ usage{model: tokens/calls}  → per-model table
-iter_log_events(region C) ─┘                  └▶ series{time: tokens/calls}  → chart
+iter_log_events(region A) ─┐                  ┌▶ usage{model: tokens/calls}    → per-model table
+iter_log_events(region B) ─┼─▶ aggregate(...) ┼▶ series{time: tokens/calls}    → chart
+iter_log_events(region C) ─┘                  └▶ users{principal: tokens/calls} → By user table
         (lazy streams)         (sum + bucket)
 ```
+
+> **Parallel fan-out:** `app.py` reads each region's logs concurrently
+> (`ThreadPoolExecutor`, `USAGE_REGION_WORKERS=5`) via `_load_region_usage()`, then
+> merges the per-region `(usage, series, users)` results. `/usage` latency drops from
+> *sum-of-regions* to roughly *slowest-region*. (Single-region sandbox sees little
+> difference; the five-region Preprod deploy is where it pays off.)
 
 Pricing and billed-cost (Cost Explorer) happen *outside* this file — it deals
 purely in tokens and counts.
 
-## Client-deploy checklist (for this data path)
+## Preprod-deploy checklist (for this data path)
 
-- **Enable invocation logging in every client region** (`PutModelInvocationLoggingConfiguration`
+- **Enable invocation logging in every Preprod region** (`PutModelInvocationLoggingConfiguration`
   + a logging role with `CreateLogGroup`/`CreateLogStream`/`PutLogEvents`). Add the
   `aws:SourceAccount` condition on the role's trust policy.
 - **Verify each region's log group actually has events** after enabling — the

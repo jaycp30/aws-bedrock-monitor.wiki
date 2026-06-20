@@ -29,34 +29,60 @@ See **[Bedrock Guardrails](Bedrock-Guardrails)** for a deep dive on the enforcem
 
 ---
 
-## Request flow (end to end)
+## Request flow (end to end) — **asynchronous**
+
+Ask runs as a **two-call async job**, not a single blocking request. A tool-use
+Converse loop can take longer than the HTTP API's hard **30 s** integration timeout,
+so the API Lambda no longer waits for the model. Instead it enqueues a job and the
+browser polls for the result.
 
 ```
 Browser (AskBox.tsx)
   │  user types a question; React keeps the whole thread in state
   ▼
-api.ts  askChat()
-  │  POST /ask  { "messages": [ {role,text}, ... ] }
+api.ts  askChat(messages, range)
+  │  POST /ask  { "messages": [ {role,text}, ... ], "range": "7d" }
   │  Authorization: Bearer <Cognito JWT>
   ▼
 API Gateway (HTTP API + Cognito JWT authorizer)
   ▼
-Lambda  app.py  handler()
-  │  _validate_chat()  → clean, alternating user/assistant history
+Lambda  app.py  handler()              ← returns FAST
+  │  _validate_chat() → clean history
+  │  _create_ask_job() → write job to DynamoDB (status=queued),
+  │                      async-invoke AskWorkerFunction (InvocationType=Event)
   ▼
-ask.py  ask_chat(history)
-  │  build Converse messages; tag ONLY the latest user turn for the Guardrail
+202  { "job_id": "...", "status": "queued" }
+  ┊
+  ┊  (meanwhile, off the request path)
+  ▼
+Lambda  app.py  ask_worker_handler()   ← AskWorkerFunction
+  │  status=running
+  ▼
+ask.py  ask_chat(history, default_range=range)
+  │  tag ONLY the latest user turn for the Guardrail
   ▼
 bedrock.converse()  (loops up to MAX_TURNS)
-  │  model asks for get_usage  →  ask.py calls app.get_usage_payload()
-  │  real numbers go back to the model  →  model writes the answer
+  │  model asks get_usage → app.get_usage_payload() → real numbers → answer
   ▼
-{ "answer": "..." }  →  back up the chain to the chat thread
+DynamoDB job: status=complete, answer="..."   (or status=failed, error="...")
+
+Browser polls every ~1–2.5 s:
+  GET /ask/{job_id}  →  app._get_ask_job()  →  { status, answer | error }
+  until status is complete or failed (120 s browser budget).
 ```
 
 **Key property: the Lambda is stateless.** It keeps no conversation memory. The
 *browser* carries the conversation and re-sends the recent turns with every request.
 This is why you can scale to zero and why "Clear conversation" is purely client-side.
+
+**Why async?** API Gateway HTTP APIs cap a Lambda integration at 30 s. A multi-step
+tool-use Converse (especially across several monitored regions) can exceed that and
+return a `503`/timeout mid-answer. Splitting into *enqueue → poll* removes that ceiling;
+the worker has the full Lambda timeout (90 s) to finish.
+
+**Job store:** `AskJobsTable` (DynamoDB, `PAY_PER_REQUEST`) keyed by `job_id`, with a
+`expires_at` TTL that auto-deletes jobs after ~6 h. Each job is owner-scoped (the
+Cognito `sub`), so `GET /ask/{job_id}` only returns a job to the user who created it.
 
 ---
 
@@ -81,10 +107,17 @@ MAX_TOKENS  = int(os.environ.get("ASK_MAX_TOKENS", "1600"))
 
 A single block of text (`SYSTEM_PROMPT`) that tells the model:
 - Answer **only** about this account's Bedrock usage, tokens, models, regions,
-  cache usage, and cost.
+  **IAM users/principals**, cache usage, and cost.
 - **Always call `get_usage`** to fetch real figures — never invent numbers.
 - Politely decline and redirect anything off-topic.
 - Only recent turns are visible; if the user references something older, ask them to restate it.
+
+At call time the prompt is suffixed with the **dashboard's currently selected range**
+(`today | 7d | 30d | 90d`), passed through from the UI, so "how much did I spend?"
+uses the same window the user is looking at when they don't name one explicitly.
+Questions like *"which user has the most Bedrock usage this week?"* are now in scope —
+the usage payload carries a `by_user` breakdown sourced from the invocation logs'
+`identity.arn` (see **[Bedrock Invocation Logging](Bedrock-Invocation-Logging)**).
 
 ### The tool (data boundary)
 
@@ -138,22 +171,41 @@ QA-Hardening-Findings for the bug this fixed.
 
 ### Observability
 
-`_log_json()` emits compact structured CloudWatch logs (`ask_converse_timing`,
-`ask_tool_timing`) — **without** logging prompt or answer text. You get timings and
-stop reasons for debugging, not user content.
+`_log_json()` emits compact structured CloudWatch logs — **without** logging prompt or
+answer text. You get timings and stop reasons for debugging, not user content:
+
+| Marker | Where | Meaning |
+|--------|-------|---------|
+| `ask_job_created` | API Lambda | `POST /ask` enqueued a job (`job_id`, `default_range`) |
+| `ask_converse_timing` | worker | one `bedrock.converse()` round-trip + `stop_reason` |
+| `ask_tool_timing` | worker | a `get_usage` tool call ran |
+| `ask_timing` | worker | job finished OK (`job_id`, `ask_chat_ms`, total `duration_ms`) |
+| `ask_empty_answer` | worker / `ask.py` | model returned no text; job marked `failed` |
 
 ---
 
-## The HTTP route — `backend/app.py`
+## The HTTP routes — `backend/app.py`
 
-- **Route:** `POST /ask` (alongside `GET /usage`), declared in `template.yaml`.
-- **Validation:** `_validate_chat()` is the security boundary for input. It:
+Ask spans **two routes** plus a separate worker handler:
+
+- **`POST /ask`** — *enqueue.* Validates the thread, then `_create_ask_job()` writes a
+  `queued` row to `AskJobsTable` and async-invokes `AskWorkerFunction`. Returns
+  **`202 { job_id, status }`** immediately. It does **not** call Bedrock.
+- **`GET /ask/{job_id}`** — *poll.* `_get_ask_job()` reads the job (consistent read),
+  checks the caller owns it (Cognito `sub`), and returns `{ status, answer | error }`.
+- **`ask_worker_handler`** — the async entrypoint behind `AskWorkerFunction`. Marks the
+  job `running`, calls `ask.ask_chat(history, default_range=range)`, then writes
+  `complete` + `answer` (or `failed` + `error`). It **refuses to mark an empty answer
+  as complete** — if Bedrock returns no text it sets `failed` and logs `ask_empty_answer`.
+
+**Validation:** `_validate_chat()` is the security boundary for input. It:
   - accepts `{"messages": [...]}` (multi-turn) or legacy `{"question": "..."}`,
   - requires roles to be `user`/`assistant` and to **alternate**,
   - requires the thread to **end with a user** message,
   - truncates over-long turns (`MAX_TURN_CHARS`) and caps the number of turns (`MAX_CHAT_TURNS`).
-- `bedrock-runtime` is **lazy-imported** only on `/ask`, so `/usage` requests don't
-  pay the import cost.
+
+`bedrock-runtime` is **lazy-imported** only in the worker, so `/usage` and the fast
+`POST /ask` enqueue path don't pay the import cost.
 
 ---
 
@@ -162,11 +214,20 @@ stop reasons for debugging, not user content.
 Everything the agent needs is provisioned in the stack:
 
 - **`BedrockModelId` parameter** — chooses the model/inference profile per deploy.
+- **`AskWorkerFunction`** (`AWS::Serverless::Function`, handler `app.ask_worker_handler`) —
+  the async worker that actually runs Converse. Same code bundle as `UsageFunction`,
+  different handler. Gets its own env vars and least-privilege IAM (it can `UpdateItem`
+  on the jobs table, `InvokeModel`, and `ApplyGuardrail`).
+- **`AskJobsTable`** (`AWS::DynamoDB::Table`, `PAY_PER_REQUEST`) — the job store, keyed
+  by `job_id`, with TTL attribute `expires_at` (jobs auto-expire after ~6 h).
 - **Lambda env vars** wire it together: `BEDROCK_MODEL_ID`, `ASK_MAX_TOKENS`,
-  `GUARDRAIL_ID`, `GUARDRAIL_VERSION`.
-- **IAM (least privilege)** — two scoped statements:
+  `GUARDRAIL_ID`, `GUARDRAIL_VERSION`, plus async glue `ASK_JOBS_TABLE`,
+  `ASK_WORKER_FUNCTION`, `ASK_JOB_TTL_SECONDS`.
+- **IAM (least privilege)** — scoped statements on the API Lambda:
   - `AskAgentInvoke` → `bedrock:InvokeModel*` on the specific inference profile ARN.
   - `AskAgentGuardrail` → `bedrock:ApplyGuardrail` on the Guardrail ARN only.
+  - `AskJobsApi` → `dynamodb:GetItem/PutItem/UpdateItem` on the jobs table only.
+  - `AskWorkerInvoke` → `lambda:InvokeFunction` on `AskWorkerFunction` only.
 - **`UsageGuardrail`** (`AWS::Bedrock::Guardrail`) — four narrow DENY topics
   (CreativeWriting, GeneralKnowledge, CodingHelp, PersonalAdvice) plus content
   filters (`PROMPT_ATTACK` HIGH on input, `MISCONDUCT` MEDIUM). Full details and
@@ -182,15 +243,26 @@ Everything the agent needs is provisioned in the stack:
 A deliberately small chat surface:
 
 - Holds the whole conversation in `thread` (React state). On submit it appends the
-  user turn, calls `askChat(nextThread.slice(-SENT_TURNS))` (last 12 turns), and
-  appends the assistant reply.
+  user turn, calls `askChat(nextThread.slice(-SENT_TURNS), range)` (last 12 turns plus
+  the **currently selected dashboard range**), and appends the assistant reply.
+- **Failure rollback:** if the call throws, the pending user message is rolled back
+  (`setThread(thread); setQ(text)`) so a retry doesn't create an invalid
+  `user → user` history and the user keeps their typed text.
 - Shows starter **suggestion chips** when empty, a **thinking** indicator (which
   escalates its wording after 4s of waiting), and a **Clear conversation** button
   (client-side only — there's no server state to clear).
-- `askChat()` in `api.ts` does `POST /ask` with the Cognito bearer token and reads
-  back `data.answer`.
+- `askChat()` in `api.ts` does `POST /ask`; on a **`202 { job_id }`** it then
+  **polls** `GET /ask/{job_id}` (`waitForAskJob()`) with a gentle backoff (~1 → 2.5 s)
+  up to a 120 s budget, returning the answer once `status` is `complete`. A `failed`
+  job surfaces its `error` message; a completed-but-empty answer is treated as an
+  error rather than rendering the old `(no answer)` placeholder.
 - **Demo mode:** when no backend is configured, `askChat()` returns a canned message
   instead of calling the API — so the static demo build still renders the box.
+
+> **Deploy gotcha:** the async backend and the polling frontend must ship *together*.
+> An older Amplify bundle that reads `202 { job_id }` as if it were the final answer
+> will show `(no answer)` even though the backend is fine and DynamoDB holds the real
+> answer. Rebuild Amplify (don't use `[skip-cd]` on the frontend commit) and hard-refresh.
 
 ---
 
@@ -231,20 +303,23 @@ that calls it lives in `backend/app.py`. Precise breakdown:
 | Model + limits config | `ask.py:19-25` | `MODEL_ID` (Haiku default), `MAX_TURNS`, `MAX_TOKENS`, `GUARDRAIL_ID`/`VERSION` — all env-driven |
 | System prompt | `ask.py:29-40` | `SYSTEM_PROMPT` — steers the model to usage/cost topics, "always use the tool, never invent numbers" |
 | Tool definition | `ask.py:42-66` | `TOOLS` — the single `get_usage` tool with its input schema (`range` enum) |
-| Tool executor | `ask.py:76-90` | `_run_tool()` — calls the dashboard's own `get_usage_payload()` so answers use real numbers |
-| Converse call builder | `ask.py:93-107` | `_converse_kwargs()` — assembles model + system + tools + Guardrail config |
-| Main loop | `ask.py:120-186` | `ask_chat()` — builds messages, tags the latest turn for the Guardrail, runs the `bedrock.converse()` tool-use loop |
-| CLI / single-question entry | `ask.py:115-117` | `ask()` — wraps `ask_chat()` for one-shot use |
+| Tool executor | `_run_tool()` | calls the dashboard's own `get_usage_payload()` so answers use real numbers; `range` is sanitised against the selected `default_range` |
+| Converse call builder | `_converse_kwargs(messages, default_range)` | assembles model + system (suffixed with the selected range) + tools + Guardrail config |
+| Main loop | `ask_chat(history, region, default_range)` | builds messages, tags the latest turn for the Guardrail, runs the `bedrock.converse()` tool-use loop; logs `ask_empty_answer` and returns a graceful message if the model produces no text |
+| CLI / single-question entry | `ask(question, region, default_range)` | wraps `ask_chat()` for one-shot use |
 
-### `backend/app.py` — the route that invokes it
+### `backend/app.py` — the routes + async worker that invoke it
 
-| What | Location | Purpose |
-|------|----------|---------|
-| Input validation | `app.py:332-371` | `_validate_chat()` — cleans the `{messages:[...]}` thread (roles alternate, ends with user, length caps) |
-| The `POST /ask` handler | `app.py:394-415` | Validates, lazy-imports `ask`, calls `ask.ask_chat(history, region=...)`, returns `{answer}` |
+| What | Anchor | Purpose |
+|------|--------|---------|
+| Input validation | `_validate_chat()` | cleans the `{messages:[...]}` thread (roles alternate, ends with user, length caps) |
+| Selected range | `_ask_range()` | reads/sanitises the `range` field from the request body |
+| Enqueue handler | `_create_ask_job()` (called from `POST /ask`) | writes a `queued` job to `AskJobsTable`, async-invokes `AskWorkerFunction`, returns `202 {job_id}` |
+| Poll handler | `_get_ask_job()` (called from `GET /ask/{job_id}`) | owner-scoped read of the job → `{status, answer | error}` |
+| Async worker | `ask_worker_handler()` | runs `ask.ask_chat(...)` off the request path; writes `complete`+`answer` or `failed`+`error`; refuses empty answers |
 
-> Line numbers are a snapshot and may drift as the code changes — use the function
-> and constant names as the durable anchors.
+> These are durable function-name anchors rather than line numbers, which drift as the
+> code changes.
 
 ## Related pages
 
