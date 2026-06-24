@@ -47,6 +47,13 @@ re-checked on read to guard against hash collisions. The bucket is private (all 
 access blocked), AES256-encrypted, and has a **2-day lifecycle expiry** on the `usage/`
 prefix so stale objects clean themselves up.
 
+> **Cost Explorer shares this bucket too.** The billed-cost lookup
+> (`_billed_cost_by_region`) caches under a separate `cost/v1/` prefix in the *same*
+> bucket, because the CE `GetCostAndUsage` API **costs $0.01 per request** and the
+> warmup pre-builds four ranges. Without a shared cache, every cold-start warmup
+> re-paid for CE (~$3.84/day worst case); with it, CE is hit ~4×/day. See
+> **[Pricing & Billed Cost](Pricing-and-Billed-Cost)** for the three-tier CE cache.
+
 ---
 
 ## Stale-while-revalidate (why you sometimes see a banner)
@@ -62,10 +69,10 @@ next warmup tick.
 
 ---
 
-## Background warmup (EventBridge, every 15 min)
+## Background warmup (EventBridge, every 30 min)
 
 So the cache is usually warm *before* anyone asks, an **EventBridge schedule**
-(`rate(15 minutes)`) invokes the API Lambda with:
+(`rate(30 minutes)`) invokes the API Lambda with:
 
 ```json
 { "warmup": true }
@@ -93,7 +100,9 @@ risk a mid-build Lambda timeout.
 | `USAGE_REGION_WORKERS` | `5` | `ThreadPoolExecutor` size for parallel per-region log reads |
 | `USAGE_WARMUP_RANGES` | `today,7d,30d,90d` | ranges the EventBridge job pre-builds |
 | `USAGE_SHARED_CACHE_BUCKET` | `!Ref UsageCacheBucket` | S3 bucket for the shared cache (empty disables it) |
-| `USAGE_SHARED_CACHE_PREFIX` | `usage/v1` | key prefix inside the bucket |
+| `USAGE_SHARED_CACHE_PREFIX` | `usage/v1` | key prefix for `/usage` payloads |
+| `CE_SHARED_CACHE_PREFIX` | `cost/v1` | key prefix for Cost Explorer billed-cost results (same bucket) |
+| `CE_CACHE_TTL_SECONDS` | `21600` (6h) | fresh window for the CE billed-cost cache (`/tmp` + shared S3) |
 
 Set `USAGE_CACHE_TTL_SECONDS=0` to disable caching entirely (every request rebuilds).
 
@@ -106,6 +115,7 @@ Set `USAGE_CACHE_TTL_SECONDS=0` to disable caching entirely (every request rebui
 {"event":"usage_cache","hit":true,"source":"shared"}
 {"event":"usage_cache","hit":true,"source":"memory_stale"}
 {"event":"usage_shared_cache","hit":true,"stale":false}
+{"event":"ce_shared_cache","hit":true,"age_ms":1234.5}
 {"event":"usage_warmup","range":"7d","status":"ok"}
 {"event":"usage_warmup_skip","range":"30d"}
 ```
@@ -118,11 +128,12 @@ time-budget guard stopped before that range.
 ## Infrastructure (`template.yaml`)
 
 - **`UsageCacheBucket`** (`AWS::S3::Bucket`) — private, AES256, 2-day lifecycle on
-  `usage/`.
+  **both** the `usage/` and `cost/` prefixes.
 - **`UsageCacheWarmup`** — a `Schedule` event on `UsageFunction` firing
-  `{"warmup":true}` every 15 minutes.
+  `{"warmup":true}` every 30 minutes.
 - **IAM** — `SharedUsageCache` grants the Lambda `s3:GetObject/PutObject` scoped to
-  `${UsageCacheBucket.Arn}/usage/*` only.
+  `${UsageCacheBucket.Arn}/usage/*` **and** `${UsageCacheBucket.Arn}/cost/*` (the CE
+  billed-cost cache lives under `cost/`).
 
 ---
 

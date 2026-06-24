@@ -131,11 +131,30 @@ Key details:
 
 ### Caching & error handling
 
-- File cache in `CE_CACHE_DIR`, keyed by date range, TTL `CE_CACHE_TTL_SECONDS`
-  (~6h). Cost Explorer is slow and rate-limited, so this avoids hammering it.
-- On any failure it returns `{"_error": "..."}`; `build_payload` turns that into a
-  user-facing **warning** and sets billed cost to `{}` (the dashboard still renders
-  estimated cost). Errors are surfaced, not swallowed.
+The CE **`GetCostAndUsage` API costs $0.01 per request** — cheap per call, but the
+every-30-min warmup pre-builds four ranges, so an uncached call path adds up fast.
+`_billed_cost_by_region` therefore checks **three tiers**, keyed by date range, before
+ever paying for a CE call:
+
+1. **`/tmp` file cache** (`CE_CACHE_DIR`) — free, but only lives inside one warm Lambda
+   container. Dies on cold start.
+2. **Shared S3 cache** (`UsageCacheBucket`, key `cost/v1/<start>_<end>.json`) —
+   survives cold starts and is shared across **all** containers and the warmup job.
+   Stores `{created_at, costs}`; honoured while younger than `CE_CACHE_TTL_SECONDS`
+   (~6h). This is the tier that stops every cold-start warmup from re-paying for CE.
+3. **CE API** — hit only on a genuine miss; the result is written back to **both** the
+   `/tmp` and S3 tiers.
+
+> **Why this matters:** before the S3 tier existed, the cache lived only in `/tmp`.
+> A `rate(15 minutes)` warmup landing on a recycled (cold) container missed the cache
+> and re-fetched all four ranges — ~384 CE calls/day worst case (~$3.84/day). With the
+> shared S3 cache + 30-min schedule it drops to ~4 calls/day (~$0.0016).
+
+On any failure `_billed_cost_by_region` returns `{"_error": "..."}` and **does not
+cache it** (neither `/tmp` nor S3) — a transient CE error can't poison the cache for
+6h. `build_payload` turns the error into a user-facing **warning** and sets billed
+cost to `{}` (the dashboard still renders estimated cost). Errors are surfaced, not
+swallowed.
 
 ---
 
@@ -163,7 +182,9 @@ This is exactly the explanation the Ask agent gives when asked "why is estimated
   cross-region prefixes are derived live — but **sanity-check a new region's prices
   resolve** (watch for `needs_pricing` flags / the "No live price found for…"
   warning) after the multi-region deploy.
-- Both caches are **per-container** and in `/tmp` — cold containers re-fetch; no
-  shared cache across Lambda instances.
+- **The CE billed-cost cache is now shared** via S3 (`cost/v1/` prefix), so cold
+  containers reuse it instead of re-paying the $0.01 CE call. The **pricing** cache
+  (`/tmp/bedrock_pricing_cache.json`) is still per-container — but that's the free
+  Price List API, not the billed CE call, so it doesn't carry a per-request charge.
 
 See also: [Bedrock Invocation Logging](Bedrock-Invocation-Logging) · [Frontend Architecture](Frontend-Architecture) · [QA Hardening Findings](QA-Hardening-Findings)
